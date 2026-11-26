@@ -3,20 +3,24 @@
 # cc-core-upgrade.sh —— CloudCone（CC）专用：只换核心、不动配置
 #
 # 做什么：
-#   把 /root/agsbx 里的 xray 升级到 v26.11.9、sing-box 升级到 1.14.4
-#   （linux-amd64 官方原版）。只替换两个二进制本体，绝不读写任何配置文件
-#   —— CC 的 Hy2 由 xray 承载、配置里有手工 brutal/quicParams 补丁，
-#   所以本脚本从头到尾不碰任何 .json / .yaml / 配置文件。
+#   把 /root/agsbx 里实际存在的核心升级：xray → v26.11.9、sing-box → 1.14.4
+#   （linux-amd64 官方原版）。两个核心各自独立判定：在主栈里有的才升；
+#   缺的（如 CC 主栈是纯 xray 承载、/root/agsbx 下没有 sing-box）明确打印
+#   跳过、并在结尾汇总里写明；两个都不在才报错退出。
+#   只替换二进制本体，绝不读写任何配置文件 —— CC 的 Hy2 由 xray 承载、
+#   配置里有手工 brutal/quicParams 补丁，所以本脚本从头到尾不碰任何
+#   .json / .yaml / 配置文件。
 #
 # 绝不碰：
-#   /root/agsbx-lite（精简版试验）、/etc/xray-relay（xray-relay 中转服务）、
-#   cloudflared 与 argo 守护、以及其它任何进程和文件。
+#   /root/agsbx-lite（精简版试验，其 sing-box 只属于 lite，不在本次范围）、
+#   /etc/xray-relay（xray-relay 中转服务）、cloudflared 与 argo 守护、
+#   以及其它任何进程和文件。
 #
 # 纪律（按以往教训写死）：
 #   - 按运行进程的 /proc/<pid>/exe 定位在用拷贝，不靠 command -v 首命中；
 #   - 按 cgroup 找 systemd 守护再停/启；无守护的会话进程按原命令行拉回；
-#   - 幂等：两个核心都已是目标版本时直接退出；备份只生成一次
-#     （xray.bak-pre-v26.11.9 / sing-box.bak-pre-1.14.4，[ -f ] || cp）；
+#   - 幂等：已是目标版本的核心跳过，全部无需升级时直接退出 0；备份只生成
+#     一次（xray.bak-pre-v26.11.9 / sing-box.bak-pre-1.14.4，[ -f ] || cp）；
 #   - 先下载、验完哈希再停服：下载官方 release，sha256 全串写死比对，
 #     不过就中止，此时系统一丝未动；
 #   - 停服后任一步失败，自动按备份回滚，并打印手动回滚方法。
@@ -51,6 +55,9 @@ NEW_SB=""
 XRAY_TARGET="" ; SB_TARGET=""
 XRAY_UNIT=""   ; SB_UNIT=""
 XRAY_INFO=""   ; SB_INFO=""
+XRAY_DO=0      ; SB_DO=0
+XRAY_STATUS="跳过（主栈无此核心）"
+SB_STATUS="跳过（主栈无此核心）"
 REPLACED=0
 STOPPED_UNITS=()
 
@@ -218,7 +225,22 @@ start_core() { # $1=core $2=unit $3=standalone_info
   return 1
 }
 
-# ---------- 回滚 ----------
+install_one() { # $1=新二进制 $2=目标路径（同目录临时名 + mv 原子替换）
+  local new=$1 target=$2 tmp
+  tmp="$target.new.$$"
+  cp "$new" "$tmp" || return 1
+  chmod 0755 "$tmp" || return 1
+  mv -f "$tmp" "$target" || return 1
+}
+
+# ---------- 汇总与回滚 ----------
+
+print_summary() {
+  log ""
+  log "—— 本次结果汇总 ——"
+  log "  xray：$XRAY_STATUS"
+  log "  sing-box：$SB_STATUS"
+}
 
 print_rollback_help() {
   local units="${STOPPED_UNITS[*]:-（普查到的单元名）}"
@@ -227,11 +249,21 @@ print_rollback_help() {
 —— 手动回滚方法（备份只生成一次、不会被后续运行覆盖，放心用）——
   1) 停服务：
        systemctl stop $units
-     （无 systemd 守护的会话进程：按路径停 pkill -f '${XRAY_TARGET:-$AGSBX_DIR/xray}' 等）
+     （无 systemd 守护的会话进程：按路径停 pkill -f '<目标路径>' 等）
+EOF
+  if [ -n "$XRAY_TARGET" ]; then
+    cat <<EOF
   2) 还原 xray：
-       cp -a ${XRAY_TARGET:-$AGSBX_DIR/xray}.${XRAY_BAK_SUFFIX} ${XRAY_TARGET:-$AGSBX_DIR/xray}
+       cp -a $XRAY_TARGET.$XRAY_BAK_SUFFIX $XRAY_TARGET
+EOF
+  fi
+  if [ -n "$SB_TARGET" ]; then
+    cat <<EOF
   3) 还原 sing-box：
-       cp -a ${SB_TARGET:-$AGSBX_DIR/sing-box}.${SB_BAK_SUFFIX} ${SB_TARGET:-$AGSBX_DIR/sing-box}
+       cp -a $SB_TARGET.$SB_BAK_SUFFIX $SB_TARGET
+EOF
+  fi
+  cat <<EOF
   4) 启服务：
        systemctl start $units
 EOF
@@ -250,8 +282,8 @@ rollback() {
   if [ -n "$SB_TARGET" ] && [ -f "$SB_TARGET.$SB_BAK_SUFFIX" ]; then
     cp -a "$SB_TARGET.$SB_BAK_SUFFIX" "$SB_TARGET" && log "  sing-box 已还原为备份（升级前版本）"
   fi
-  start_core xray "$XRAY_UNIT" "$XRAY_INFO" || true
-  start_core sing-box "$SB_UNIT" "$SB_INFO" || true
+  if [ -n "$XRAY_TARGET" ]; then start_core xray "$XRAY_UNIT" "$XRAY_INFO" || true; fi
+  if [ -n "$SB_TARGET" ]; then start_core sing-box "$SB_UNIT" "$SB_INFO" || true; fi
   print_rollback_help
 }
 
@@ -272,7 +304,7 @@ if [ "${AVAIL_KB:-0}" -lt 204800 ]; then
   exit 1
 fi
 log "  主机名：$(hostname)  架构：$(uname -m)  目标目录：$AGSBX_DIR 存在"
-log "  本脚本只替换 $AGSBX_DIR 下的 xray / sing-box 两个二进制，不碰配置、不碰 lite、不碰 relay"
+log "  本脚本只替换 $AGSBX_DIR 下实际存在的 xray / sing-box 二进制，不碰配置、不碰 lite、不碰 relay"
 
 survey
 
@@ -281,106 +313,158 @@ mapfile -t _L < <(locate_core xray)
 XRAY_TARGET=${_L[0]:-} ; XRAY_UNIT=${_L[1]:-} ; XRAY_INFO=${_L[2]:-}
 mapfile -t _L < <(locate_core sing-box)
 SB_TARGET=${_L[0]:-} ; SB_UNIT=${_L[1]:-} ; SB_INFO=${_L[2]:-}
-[ -n "$XRAY_TARGET" ] || { err "在 $AGSBX_DIR 下找不到 xray（进程没在跑、文件也不存在），已退出，未做任何更改"; exit 1; }
-[ -n "$SB_TARGET" ] || { err "在 $AGSBX_DIR 下找不到 sing-box（进程没在跑、文件也不存在），已退出，未做任何更改"; exit 1; }
-log "  xray     目标文件：$XRAY_TARGET"
-log "           守护：${XRAY_UNIT:-（无 systemd 单元，停/启按进程与原命令行处理）}"
-log "           现版本：$("$XRAY_TARGET" version 2>/dev/null | head -n 1)"
-log "  sing-box 目标文件：$SB_TARGET"
-log "           守护：${SB_UNIT:-（无 systemd 单元，停/启按进程与原命令行处理）}"
-log "           现版本：$("$SB_TARGET" version 2>/dev/null | head -n 1)"
+if [ -z "$XRAY_TARGET" ] && [ -z "$SB_TARGET" ]; then
+  err "在 $AGSBX_DIR 下既找不到 xray 也找不到 sing-box（进程没在跑、文件也不存在），已退出，未做任何更改"
+  exit 1
+fi
+if [ -n "$XRAY_TARGET" ]; then
+  log "  xray     目标文件：$XRAY_TARGET"
+  log "           守护：${XRAY_UNIT:-（无 systemd 单元，停/启按进程与原命令行处理）}"
+  log "           现版本：$("$XRAY_TARGET" version 2>/dev/null | head -n 1)"
+else
+  warn "主栈无 xray（$AGSBX_DIR 下进程没在跑、文件也不存在），本次跳过 xray"
+fi
+if [ -n "$SB_TARGET" ]; then
+  log "  sing-box 目标文件：$SB_TARGET"
+  log "           守护：${SB_UNIT:-（无 systemd 单元，停/启按进程与原命令行处理）}"
+  log "           现版本：$("$SB_TARGET" version 2>/dev/null | head -n 1)"
+else
+  warn "主栈无 sing-box（$AGSBX_DIR 下进程没在跑、文件也不存在），本次跳过 sing-box"
+  [ -n "$XRAY_TARGET" ] && log "  → 主栈无 sing-box，本次只升级 xray"
+fi
+[ -z "$XRAY_TARGET" ] && [ -n "$SB_TARGET" ] && log "  → 主栈无 xray，本次只升级 sing-box"
 
-if has_ver "$XRAY_TARGET" "$XRAY_VER" && has_ver "$SB_TARGET" "$SB_VER"; then
-  log "两个核心都已是目标版本（xray $XRAY_VER / sing-box $SB_VER），无需升级，退出（幂等）。"
+# 两个核心各自独立判定：已是目标版本的跳过，需要升级的才置 DO 标志
+if [ -n "$XRAY_TARGET" ]; then
+  if has_ver "$XRAY_TARGET" "$XRAY_VER"; then
+    XRAY_STATUS="已是新版（Xray $XRAY_VER，本次未动）"
+  else
+    XRAY_DO=1
+  fi
+fi
+if [ -n "$SB_TARGET" ]; then
+  if has_ver "$SB_TARGET" "$SB_VER"; then
+    SB_STATUS="已是新版（sing-box $SB_VER，本次未动）"
+  else
+    SB_DO=1
+  fi
+fi
+if [ "$XRAY_DO" = 0 ] && [ "$SB_DO" = 0 ]; then
+  log "没有需要升级的核心：在主栈里的都已是目标版本，缺失的跳过。退出（幂等）。"
+  print_summary
   exit 0
 fi
 
 step "下载官方二进制并校验 sha256（全串比对；不过就中止，此时系统一丝未动）"
 WORKDIR=$(mktemp -d /tmp/cc-core-upgrade.XXXXXX) || { err "建临时目录失败，已退出"; exit 1; }
 log "  临时目录：$WORKDIR"
-log "  下载 xray v${XRAY_VER}：$XRAY_URL"
-curl -fL --retry 5 --retry-delay 5 --connect-timeout 20 --max-time 900 \
-  -o "$WORKDIR/xray.zip" "$XRAY_URL" || { err "xray 下载失败，已退出（未停服、未替换）"; exit 1; }
-log "  下载 sing-box v${SB_VER}：$SB_URL"
-curl -fL --retry 5 --retry-delay 5 --connect-timeout 20 --max-time 900 \
-  -o "$WORKDIR/sb.tar.gz" "$SB_URL" || { err "sing-box 下载失败，已退出（未停服、未替换）"; exit 1; }
-unzip -o -q "$WORKDIR/xray.zip" xray -d "$WORKDIR/xrayx" \
-  || { err "xray 解压失败，已退出（未停服、未替换）"; exit 1; }
-tar -xzf "$WORKDIR/sb.tar.gz" -C "$WORKDIR" "$SB_TAR_TOP/sing-box" \
-  || { err "sing-box 解压失败，已退出（未停服、未替换）"; exit 1; }
-NEW_XRAY="$WORKDIR/xrayx/xray"
-NEW_SB="$WORKDIR/$SB_TAR_TOP/sing-box"
-chmod +x "$NEW_XRAY" "$NEW_SB" 2>/dev/null
-HX=$(sha256sum "$NEW_XRAY" | awk '{print $1}')
-HS=$(sha256sum "$NEW_SB" | awk '{print $1}')
-log "  xray     解出本体 sha256 = $HX"
-log "  sing-box 解出本体 sha256 = $HS"
-[ "$HX" = "$XRAY_SHA256" ] || { err "xray sha256 与写死值不符（期望 $XRAY_SHA256），中止，未停服、未替换"; exit 1; }
-[ "$HS" = "$SB_SHA256" ] || { err "sing-box sha256 与写死值不符（期望 $SB_SHA256），中止，未停服、未替换"; exit 1; }
-has_ver "$NEW_XRAY" "$XRAY_VER" || { err "下载的 xray 版本自报不是 $XRAY_VER，中止"; exit 1; }
-has_ver "$NEW_SB" "$SB_VER" || { err "下载的 sing-box 版本自报不是 $SB_VER，中止"; exit 1; }
-log "  哈希全串一致、版本自报无误，可以动手"
-
-step "停服（只停上面定位到的两个核心守护）"
-if ! stop_core xray "$XRAY_UNIT" "$XRAY_TARGET"; then
-  err "xray 没能停净，未替换任何文件；尝试恢复服务后退出"
-  start_core xray "$XRAY_UNIT" "$XRAY_INFO" || true
-  exit 1
+if [ "$XRAY_DO" = 1 ]; then
+  log "  下载 xray v${XRAY_VER}：$XRAY_URL"
+  curl -fL --retry 5 --retry-delay 5 --connect-timeout 20 --max-time 900 \
+    -o "$WORKDIR/xray.zip" "$XRAY_URL" || { err "xray 下载失败，已退出（未停服、未替换）"; exit 1; }
+  unzip -o -q "$WORKDIR/xray.zip" xray -d "$WORKDIR/xrayx" \
+    || { err "xray 解压失败，已退出（未停服、未替换）"; exit 1; }
+  NEW_XRAY="$WORKDIR/xrayx/xray"
+  chmod +x "$NEW_XRAY" 2>/dev/null
+  HX=$(sha256sum "$NEW_XRAY" | awk '{print $1}')
+  log "  xray     解出本体 sha256 = $HX"
+  [ "$HX" = "$XRAY_SHA256" ] || { err "xray sha256 与写死值不符（期望 $XRAY_SHA256），中止，未停服、未替换"; exit 1; }
+  has_ver "$NEW_XRAY" "$XRAY_VER" || { err "下载的 xray 版本自报不是 $XRAY_VER，中止"; exit 1; }
 fi
-if ! stop_core sing-box "$SB_UNIT" "$SB_TARGET"; then
-  err "sing-box 没能停净，未替换任何文件；尝试恢复服务后退出"
-  start_core xray "$XRAY_UNIT" "$XRAY_INFO" || true
-  start_core sing-box "$SB_UNIT" "$SB_INFO" || true
-  exit 1
+if [ "$SB_DO" = 1 ]; then
+  log "  下载 sing-box v${SB_VER}：$SB_URL"
+  curl -fL --retry 5 --retry-delay 5 --connect-timeout 20 --max-time 900 \
+    -o "$WORKDIR/sb.tar.gz" "$SB_URL" || { err "sing-box 下载失败，已退出（未停服、未替换）"; exit 1; }
+  tar -xzf "$WORKDIR/sb.tar.gz" -C "$WORKDIR" "$SB_TAR_TOP/sing-box" \
+    || { err "sing-box 解压失败，已退出（未停服、未替换）"; exit 1; }
+  NEW_SB="$WORKDIR/$SB_TAR_TOP/sing-box"
+  chmod +x "$NEW_SB" 2>/dev/null
+  HS=$(sha256sum "$NEW_SB" | awk '{print $1}')
+  log "  sing-box 解出本体 sha256 = $HS"
+  [ "$HS" = "$SB_SHA256" ] || { err "sing-box sha256 与写死值不符（期望 $SB_SHA256），中止，未停服、未替换"; exit 1; }
+  has_ver "$NEW_SB" "$SB_VER" || { err "下载的 sing-box 版本自报不是 $SB_VER，中止"; exit 1; }
+fi
+log "  需要升级的核心均已下载：哈希全串一致、版本自报无误，可以动手"
+
+step "停服（只停需要升级的核心的守护）"
+if [ "$XRAY_DO" = 1 ]; then
+  if ! stop_core xray "$XRAY_UNIT" "$XRAY_TARGET"; then
+    err "xray 没能停净，未替换任何文件；尝试恢复服务后退出"
+    start_core xray "$XRAY_UNIT" "$XRAY_INFO" || true
+    exit 1
+  fi
+fi
+if [ "$SB_DO" = 1 ]; then
+  if ! stop_core sing-box "$SB_UNIT" "$SB_TARGET"; then
+    err "sing-box 没能停净，未替换任何文件；尝试恢复已停服务后退出"
+    [ "$XRAY_DO" = 1 ] && start_core xray "$XRAY_UNIT" "$XRAY_INFO" || true
+    start_core sing-box "$SB_UNIT" "$SB_INFO" || true
+    exit 1
+  fi
 fi
 
 step "备份（只生成一次）并替换二进制（配置一字不动）"
-[ -f "$XRAY_TARGET.$XRAY_BAK_SUFFIX" ] || cp -a "$XRAY_TARGET" "$XRAY_TARGET.$XRAY_BAK_SUFFIX"
-[ -f "$SB_TARGET.$SB_BAK_SUFFIX" ] || cp -a "$SB_TARGET" "$SB_TARGET.$SB_BAK_SUFFIX"
-log "  备份：$XRAY_TARGET.$XRAY_BAK_SUFFIX"
-log "  备份：$SB_TARGET.$SB_BAK_SUFFIX"
-
-install_one() { # $1=新二进制 $2=目标路径（同目录临时名 + mv 原子替换）
-  local new=$1 target=$2 tmp
-  tmp="$target.new.$$"
-  cp "$new" "$tmp" || return 1
-  chmod 0755 "$tmp" || return 1
-  mv -f "$tmp" "$target" || return 1
-}
-install_one "$NEW_XRAY" "$XRAY_TARGET" || { err "xray 替换失败"; rollback; exit 1; }
-REPLACED=1
-install_one "$NEW_SB" "$SB_TARGET" || { err "sing-box 替换失败"; rollback; exit 1; }
-[ "$(sha256sum "$XRAY_TARGET" | awk '{print $1}')" = "$XRAY_SHA256" ] \
-  || { err "替换后 xray 落盘哈希不符"; rollback; exit 1; }
-[ "$(sha256sum "$SB_TARGET" | awk '{print $1}')" = "$SB_SHA256" ] \
-  || { err "替换后 sing-box 落盘哈希不符"; rollback; exit 1; }
+if [ "$XRAY_DO" = 1 ]; then
+  [ -f "$XRAY_TARGET.$XRAY_BAK_SUFFIX" ] || cp -a "$XRAY_TARGET" "$XRAY_TARGET.$XRAY_BAK_SUFFIX"
+  log "  备份：$XRAY_TARGET.$XRAY_BAK_SUFFIX"
+fi
+if [ "$SB_DO" = 1 ]; then
+  [ -f "$SB_TARGET.$SB_BAK_SUFFIX" ] || cp -a "$SB_TARGET" "$SB_TARGET.$SB_BAK_SUFFIX"
+  log "  备份：$SB_TARGET.$SB_BAK_SUFFIX"
+fi
+if [ "$XRAY_DO" = 1 ]; then
+  install_one "$NEW_XRAY" "$XRAY_TARGET" || { err "xray 替换失败"; rollback; exit 1; }
+  REPLACED=1
+fi
+if [ "$SB_DO" = 1 ]; then
+  install_one "$NEW_SB" "$SB_TARGET" || { err "sing-box 替换失败"; rollback; exit 1; }
+  REPLACED=1
+fi
+if [ "$XRAY_DO" = 1 ]; then
+  [ "$(sha256sum "$XRAY_TARGET" | awk '{print $1}')" = "$XRAY_SHA256" ] \
+    || { err "替换后 xray 落盘哈希不符"; rollback; exit 1; }
+fi
+if [ "$SB_DO" = 1 ]; then
+  [ "$(sha256sum "$SB_TARGET" | awk '{print $1}')" = "$SB_SHA256" ] \
+    || { err "替换后 sing-box 落盘哈希不符"; rollback; exit 1; }
+fi
 log "  已替换，落盘哈希复核一致"
 
 step "按原守护方式拉起"
-start_core xray "$XRAY_UNIT" "$XRAY_INFO" || { err "xray 拉起失败"; rollback; exit 1; }
-start_core sing-box "$SB_UNIT" "$SB_INFO" || { err "sing-box 拉起失败"; rollback; exit 1; }
+if [ "$XRAY_DO" = 1 ]; then
+  start_core xray "$XRAY_UNIT" "$XRAY_INFO" || { err "xray 拉起失败"; rollback; exit 1; }
+fi
+if [ "$SB_DO" = 1 ]; then
+  start_core sing-box "$SB_UNIT" "$SB_INFO" || { err "sing-box 拉起失败"; rollback; exit 1; }
+fi
 sleep 3
 
-step "验收（进程 exe + 版本自报）"
+step "验收（只验本次实际升级的核心：进程 exe + 版本自报）"
 OK=1
-if pid_alive_on "$XRAY_TARGET"; then
-  log "  xray 进程在跑（exe=$XRAY_TARGET），版本自报：$("$XRAY_TARGET" version 2>/dev/null | head -n 1)"
-else
-  err "xray 进程没起来"; OK=0
+if [ "$XRAY_DO" = 1 ]; then
+  if pid_alive_on "$XRAY_TARGET"; then
+    log "  xray 进程在跑（exe=$XRAY_TARGET），版本自报：$("$XRAY_TARGET" version 2>/dev/null | head -n 1)"
+  else
+    err "xray 进程没起来"; OK=0
+  fi
+  has_ver "$XRAY_TARGET" "$XRAY_VER" || { err "xray 版本自报不含 $XRAY_VER"; OK=0; }
 fi
-if pid_alive_on "$SB_TARGET"; then
-  log "  sing-box 进程在跑（exe=$SB_TARGET），版本自报：$("$SB_TARGET" version 2>/dev/null | head -n 1)"
-else
-  err "sing-box 进程没起来"; OK=0
+if [ "$SB_DO" = 1 ]; then
+  if pid_alive_on "$SB_TARGET"; then
+    log "  sing-box 进程在跑（exe=$SB_TARGET），版本自报：$("$SB_TARGET" version 2>/dev/null | head -n 1)"
+  else
+    err "sing-box 进程没起来"; OK=0
+  fi
+  has_ver "$SB_TARGET" "$SB_VER" || { err "sing-box 版本自报不含 $SB_VER"; OK=0; }
 fi
-has_ver "$XRAY_TARGET" "$XRAY_VER" || { err "xray 版本自报不含 $XRAY_VER"; OK=0; }
-has_ver "$SB_TARGET" "$SB_VER" || { err "sing-box 版本自报不含 $SB_VER"; OK=0; }
 if [ "$OK" != 1 ]; then
   err "验收未通过"
   rollback
   exit 1
 fi
-log "  核心验收通过：Xray $XRAY_VER / sing-box $SB_VER 均已在 $AGSBX_DIR 下运行"
+[ "$XRAY_DO" = 1 ] && XRAY_STATUS="已升级（Xray $XRAY_VER 正在运行）"
+[ "$SB_DO" = 1 ] && SB_STATUS="已升级（sing-box $SB_VER 正在运行）"
+log "  核心验收通过：本次升级的核心均已在 $AGSBX_DIR 下以新版本运行"
 
 log ""
 log "  本机监听端口（ss，参考）："
@@ -392,6 +476,7 @@ SUB_LINES=$(curl -s -m 10 "$SUB_URL_LOCAL" 2>/dev/null | wc -l)
 log "  实测订阅返回行数：$SUB_LINES（此项仅作提示，不作本次升级成败判据；判据是上面的进程 exe 与版本自报）"
 
 print_rollback_help
+print_summary
 log ""
-log "完成：xray 已升到 v$XRAY_VER、sing-box 已升到 $SB_VER，只换了二进制，配置未动。"
+log "完成：只换了二进制，配置未动。"
 exit 0
